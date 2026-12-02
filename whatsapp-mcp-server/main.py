@@ -13,6 +13,7 @@ from mcp_config import resolve_host, resolve_port, resolve_transport
 from parent_watchdog import install_stdio_parent_watchdog
 from whatsapp import (
     MESSAGES_DB_PATH,
+    get_contact_identity,
     msg_to_dict,
 )
 from whatsapp import (
@@ -158,23 +159,32 @@ def get_contact(
             jid_user = jid.split("@", 1)[0]
             break
 
+    phone_number, lid = get_contact_identity(jid)
+    if not chat and bare_numeric_digits and not lid:
+        candidate = f"{bare_numeric_digits}@lid"
+        mapped_phone, mapped_lid = get_contact_identity(candidate)
+        if mapped_phone:
+            jid, is_lid, jid_user = candidate, True, bare_numeric_digits
+            phone_number, lid = mapped_phone, mapped_lid
+
     if chat and chat.get("name"):
         display_name = chat["name"]
         resolved = display_name not in (jid, jid_user)
     else:
-        # Fallback: best-effort sender-name resolution (may use fuzzy LIKE lookup).
         display_name = whatsapp_get_sender_name(jid)
-        resolved = display_name not in (jid, jid_user, identifier)
+        if is_lid and phone_number and display_name in (jid, jid_user, identifier):
+            display_name = whatsapp_get_sender_name(f"{phone_number}@s.whatsapp.net")
+        resolved = display_name not in (jid, jid_user, identifier, phone_number, f"{phone_number}@s.whatsapp.net")
 
     return {
         "identifier": identifier,
         "jid": jid,
-        "phone_number": jid_user if not is_lid else None,
-        "lid": jid_user if is_lid else None,
+        "phone_number": phone_number,
+        "lid": lid,
         "name": display_name if resolved else jid_user,
         "display_name": display_name,
         "is_lid": is_lid,
-        "resolved": resolved,
+        "resolved": resolved or (is_lid and phone_number is not None),
     }
 
 
@@ -194,7 +204,7 @@ def list_messages(
 ) -> list[dict[str, Any]]:
     """Get WhatsApp messages matching specified criteria with optional context.
 
-    Each message includes sender_display showing "Name (phone)" for easy identification.
+    Each message includes the sender JID, LID, and phone number when known. The phone is null if WhatsApp did not supply a mapping.
 
     Args:
         after: ISO-8601 date string (e.g., "2026-01-01" or "2026-01-01T09:00:00")
@@ -421,7 +431,9 @@ def mark_messages_read(
 
 
 @mcp.tool()
-def send_file(recipient: str, media_path: str, caption: str = "") -> dict[str, Any]:
+def send_file(
+    recipient: str, media_path: str = "", caption: str = "", media_base64: str = "", filename: str = ""
+) -> dict[str, Any]:
     """Send a file (image, video, document) via WhatsApp, optionally with a caption.
 
     When `caption` is provided, the file and text arrive as a single
@@ -431,16 +443,20 @@ def send_file(recipient: str, media_path: str, caption: str = "") -> dict[str, A
     Args:
         recipient: Either a phone number with country code (no + or symbols),
                  or a JID (e.g., "123456789@s.whatsapp.net" or "123456789@g.us")
-        media_path: Absolute path to the media file (image, video, document)
-        caption: Optional text rendered with the file as a caption. Omit for a
-                 bare attachment.
+        media_path: Existing bridge-local path in an allowed media root. Omit when passing bytes.
+        caption: Optional text rendered with the attachment.
+        media_base64: Base64 file content, or a base64 data URI, up to 10 MiB decoded.
+                      Use this for files on the MCP client's computer. Include filename.
+        filename: Plain filename with an extension (for example, pass.png) for inline content.
 
     Returns:
         A dictionary containing success status and a status message
     """
 
     # Call the whatsapp_send_file function
-    success, status_message = whatsapp_send_file(recipient, media_path, caption)
+    success, status_message = whatsapp_send_file(
+        recipient, media_path, caption, media_base64=media_base64, filename=filename
+    )
     return {"success": success, "message": status_message}
 
 

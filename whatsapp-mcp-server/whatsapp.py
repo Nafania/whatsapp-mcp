@@ -4,6 +4,7 @@ import os.path
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 import requests
@@ -21,6 +22,8 @@ WHATSMEOW_DB_PATH = os.getenv(
     os.path.join(_DEFAULT_BRIDGE_STORE_DIR, "whatsapp.db"),
 )
 WHATSAPP_API_BASE_URL = os.getenv("WHATSAPP_API_URL", "http://localhost:8080/api")
+
+MAX_INLINE_MEDIA_BASE64 = ((10 * 1024 * 1024 + 2) // 3) * 4
 
 _BRIDGE_TOKEN_PATH = os.path.join(os.path.dirname(WHATSMEOW_DB_PATH), ".bridge-token")
 
@@ -119,8 +122,16 @@ class MessageContext:
 
 def msg_to_dict(message: Message, include_sender_name: bool = True) -> dict[str, Any]:
     """Convert a Message dataclass to a dictionary for JSON serialization."""
-    # Extract phone number from JID (e.g., "1234567890@s.whatsapp.net" -> "1234567890")
-    sender_phone = message.sender.split("@")[0] if "@" in message.sender else message.sender
+    sender_jid = message.sender or None
+    chat_user = message.chat_jid.split("@", 1)[0]
+    if message.chat_jid.endswith("@g.us") and sender_jid in (message.chat_jid, chat_user):
+        # Older group history sometimes stored the chat itself as the sender.
+        sender_jid = None
+    if sender_jid and "@" not in sender_jid:
+        is_lid = message.chat_jid == f"{sender_jid}@lid" or _resolve_lid_to_phone(sender_jid) is not None
+        sender_jid += "@lid" if is_lid else "@s.whatsapp.net"
+    sender_phone, lid = get_contact_identity(sender_jid) if sender_jid else (None, None)
+    sender_lid = f"{lid}@lid" if lid else None
 
     sender_name = None
     sender_display = None
@@ -128,20 +139,21 @@ def msg_to_dict(message: Message, include_sender_name: bool = True) -> dict[str,
         if message.is_from_me:
             sender_name = "Me"
             sender_display = "Me"
-        else:
-            resolved_name = get_sender_name(message.sender)
-            # Check if we got an actual name (not just the JID back)
-            if resolved_name and resolved_name != message.sender and resolved_name != sender_phone:
+        elif sender_jid:
+            label = sender_phone or sender_lid or sender_jid
+            resolved_name = get_sender_name(sender_jid)
+            if resolved_name and resolved_name not in (sender_jid, sender_phone, lid):
                 sender_name = resolved_name
-                sender_display = f"{resolved_name} ({sender_phone})"
+                sender_display = f"{resolved_name} ({label})"
             else:
-                sender_name = sender_phone
-                sender_display = sender_phone
+                sender_name = label
+                sender_display = label
 
     return {
         "id": message.id,
         "timestamp": message.timestamp.isoformat(),
-        "sender_jid": message.sender,
+        "sender_jid": sender_jid,
+        "sender_lid": sender_lid,
         "sender_phone": sender_phone,
         "sender_name": sender_name,
         "sender_display": sender_display,  # "Name (phone)" or just phone if no name
@@ -212,24 +224,9 @@ def _sender_aliases(value: str) -> list[str]:
     # whatsmeow_lid_map (whatsapp.db) maps pn<->lid; we emit all four forms so
     # an IN-based filter catches every row regardless of which form was stored.
     bare = value.split("@", 1)[0]
-    pn: str | None = None
-    lid: str | None = None
-    if os.path.isfile(WHATSMEOW_DB_PATH):
-        try:
-            conn = sqlite3.connect(WHATSMEOW_DB_PATH)
-            try:
-                row = conn.execute("SELECT lid FROM whatsmeow_lid_map WHERE pn = ?", (bare,)).fetchone()
-                if row:
-                    pn, lid = bare, row[0]
-                else:
-                    row = conn.execute("SELECT pn FROM whatsmeow_lid_map WHERE lid = ?", (bare,)).fetchone()
-                    if row:
-                        lid, pn = bare, row[0]
-            finally:
-                conn.close()
-        except sqlite3.Error:
-            pass
-
+    pn, lid = get_contact_identity(value)
+    if "@" not in value and not lid:
+        pn, lid = get_contact_identity(f"{bare}@lid")
     aliases: list[str] = []
     if pn:
         aliases += [pn, f"{pn}@s.whatsapp.net"]
@@ -242,30 +239,29 @@ def _sender_aliases(value: str) -> list[str]:
     return aliases
 
 
-def _resolve_lid_to_phone(lid_or_jid: str) -> str | None:
-    """Resolve a WhatsApp LID (linked device identifier) to a phone number.
-
-    WhatsApp's newer protocol uses opaque LIDs (e.g. '35047067385985') as sender
-    identifiers instead of phone numbers. The whatsmeow_lid_map table maps these
-    back to real phone numbers.
-
-    Returns the phone number if found, None otherwise.
-    """
-    if not os.path.exists(WHATSMEOW_DB_PATH):
-        return None
-    # Extract the numeric part from JID-style strings (e.g. '35047067385985@lid')
-    lid = lid_or_jid.split("@")[0] if "@" in lid_or_jid else lid_or_jid
+def get_contact_identity(jid: str) -> tuple[str | None, str | None]:
+    """Return a verified phone number and numeric LID, where available."""
+    user, _, server = jid.partition("@")
+    if not user or server not in ("lid", "s.whatsapp.net"):
+        return None, None
+    is_lid = server == "lid"
+    column = "lid" if is_lid else "pn"
+    conn = None
     try:
-        conn = sqlite3.connect(WHATSMEOW_DB_PATH)
-        cursor = conn.cursor()
-        cursor.execute("SELECT pn FROM whatsmeow_lid_map WHERE lid = ? LIMIT 1", (lid,))
-        row = cursor.fetchone()
-        return row[0] if row else None
+        conn = sqlite3.connect(Path(WHATSMEOW_DB_PATH).resolve().as_uri() + "?mode=ro", uri=True)
+        row = conn.execute(f"SELECT pn, lid FROM whatsmeow_lid_map WHERE {column} = ?", (user,)).fetchone()
+        if row:
+            return row[0] or None, row[1] or None
     except sqlite3.Error:
-        return None
+        pass
     finally:
-        if "conn" in locals():
+        if conn is not None:
             conn.close()
+    return (None, user) if is_lid else (user, None)
+
+
+def _resolve_lid_to_phone(lid: str) -> str | None:
+    return get_contact_identity(f"{lid.split('@', 1)[0]}@lid")[0]
 
 
 def _resolve_name_from_whatsmeow(jid: str) -> str | None:
@@ -280,28 +276,24 @@ def _resolve_name_from_whatsmeow(jid: str) -> str | None:
     if not os.path.exists(WHATSMEOW_DB_PATH):
         return None
 
-    lookup_jid = jid
-    jid_prefix = jid.split("@")[0] if "@" in jid else jid
-    jid_suffix = jid.split("@")[1] if "@" in jid else ""
-
-    # If this is a LID (@lid suffix) or a raw number, try LID map first.
-    # LIDs overlap in length with phone numbers (12-15 digits) so we always
-    # attempt LID resolution and fall through to direct contact lookup if not found.
-    if jid_suffix in ("lid", ""):
-        phone = _resolve_lid_to_phone(jid_prefix)
-        if phone:
-            lookup_jid = phone + "@s.whatsapp.net"
-        elif jid_suffix == "lid":
-            # Definitely a LID but not in the map — can't resolve
-            return None
+    phone, lid = get_contact_identity(jid)
+    if "@" not in jid:
+        phone = _resolve_lid_to_phone(jid)
+    phone_jid = f"{phone}@s.whatsapp.net" if phone else jid
+    lid_jid = f"{lid}@lid" if lid else jid
 
     try:
-        conn = sqlite3.connect(WHATSMEOW_DB_PATH)
+        conn = sqlite3.connect(Path(WHATSMEOW_DB_PATH).resolve().as_uri() + "?mode=ro", uri=True)
         cursor = conn.cursor()
-        # whatsmeow_contacts columns: our_jid, their_jid, first_name, full_name, push_name, business_name
         cursor.execute(
-            "SELECT full_name, push_name, first_name, business_name FROM whatsmeow_contacts WHERE their_jid = ? LIMIT 1",
-            (lookup_jid,),
+            """
+            SELECT full_name, push_name, first_name, business_name FROM whatsmeow_contacts
+            WHERE their_jid IN (?, ?, ?) AND coalesce(nullif(full_name, ''), nullif(push_name, ''),
+                   nullif(first_name, ''), nullif(business_name, '')) IS NOT NULL
+            ORDER BY their_jid <> ?, their_jid <> ?
+            LIMIT 1
+            """,
+            (phone_jid, lid_jid, jid, phone_jid, jid),
         )
         row = cursor.fetchone()
         if row:
@@ -334,12 +326,8 @@ def get_sender_name(sender_jid: str) -> str:
         result = cursor.fetchone()
 
         # If no result, try looking for the number within JIDs
-        if not result:
-            # Extract the phone number part if it's a JID
-            if "@" in sender_jid:
-                phone_part = sender_jid.split("@")[0]
-            else:
-                phone_part = sender_jid
+        if not result and "@" not in sender_jid:
+            phone_part = sender_jid
 
             cursor.execute(
                 """
@@ -1080,7 +1068,9 @@ def send_message(
         return False, f"Unexpected error: {str(e)}"
 
 
-def send_file(recipient: str, media_path: str, caption: str = "") -> tuple[bool, str]:
+def send_file(
+    recipient: str, media_path: str = "", caption: str = "", *, media_base64: str = "", filename: str = ""
+) -> tuple[bool, str]:
     """Send a media file (image, video, document) with an optional caption.
 
     The bridge populates the WA media-message Caption field from `message`, so
@@ -1092,14 +1082,25 @@ def send_file(recipient: str, media_path: str, caption: str = "") -> tuple[bool,
         if not recipient:
             return False, "Recipient must be provided"
 
-        if not media_path:
-            return False, "Media path must be provided"
-
-        if not os.path.isfile(media_path):
-            return False, f"Media file not found: {media_path}"
+        payload = {"recipient": recipient}
+        if media_base64 or filename:
+            if media_path or not media_base64 or not filename:
+                return False, "Provide media_base64 and filename, or media_path"
+            if media_base64.startswith("data:"):
+                header, separator, media_base64 = media_base64.partition(",")
+                if not separator or not header.endswith(";base64") or not media_base64:
+                    return False, "Invalid base64 data URI"
+            if len(media_base64) > MAX_INLINE_MEDIA_BASE64:
+                return False, "Attachment exceeds 10 MiB"
+            payload.update(media_base64=media_base64, filename=filename)
+        else:
+            if not media_path:
+                return False, "Provide media_base64 and filename, or media_path"
+            if not os.path.isfile(media_path):
+                return False, f"Media file not found: {media_path}"
+            payload["media_path"] = media_path
 
         url = f"{WHATSAPP_API_BASE_URL}/send"
-        payload = {"recipient": recipient, "media_path": media_path}
         if caption:
             payload["message"] = caption
 
