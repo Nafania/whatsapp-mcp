@@ -33,6 +33,17 @@ unreleased commits ahead on 2026-12-02; none of them add MCP tool annotations.
    transcribe_audio. Not annotated: download_media (writes a local file) and the
    write tools send_message, send_reaction, send_file, send_audio_message,
    mark_messages_read.
+4. **Signed media download URLs** (backport of upstream PR
+   [#312](https://github.com/verygoodplugins/whatsapp-mcp/pull/312), commit
+   `cdcdfd6`, unmerged upstream as of 2026-12-13). With
+   `WHATSAPP_MEDIA_BASE_URL` set, `download_media` also returns `url`: an
+   HMAC-signed link (per-process key, 1 h TTL, dies on restart) served by the
+   server's own HTTP transport at `/media/<store-relative path>`. Lets remote
+   clients fetch original documents (PDF etc.). Fork-only addition on top:
+   `media_links.install_log_redaction()` replaces the `sig=` value with
+   `REDACTED` in `uvicorn.access`/`uvicorn.error` logs, so the journal never
+   holds a usable link. Drop the backport when upstream releases #312 (keep the
+   log redaction unless upstream adds an equivalent).
 
 ### Go bridge (not in this repo yet)
 
@@ -75,5 +86,5 @@ Then update the "Upstream base" section here and redeploy as above.
 ## Drop the fork when
 
 Upstream releases a version whose `tools/list` returns `annotations.readOnlyHint`
-for the read-only tools **and** covers (or we no longer need) the LID and inline
-base64 patches. Then switch CT 107 back to upstream and archive this fork.
+for the read-only tools **and** covers (or we no longer need) the LID, inline
+base64 and signed media URL patches. Then switch CT 107 back to upstream and archive this fork.

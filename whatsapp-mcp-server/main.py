@@ -513,6 +513,9 @@ def download_media(message_id: str, chat_jid: str) -> dict[str, Any]:
     return result
 
 
+media_links.install_log_redaction()
+
+
 @mcp.custom_route(media_links.ROUTE_PREFIX + "{path:path}", methods=["GET"])
 async def media_file(request: Request) -> Response:
     """Serve a file named by a signed URL from download_media (http/sse transports only)."""

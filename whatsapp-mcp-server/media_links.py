@@ -9,7 +9,9 @@ one file only, and only until it expires or the server restarts.
 
 import hashlib
 import hmac
+import logging
 import os
+import re
 import secrets
 import time
 from pathlib import Path
@@ -67,3 +69,27 @@ def resolve(rel_path: str, expires: str, sig: str, store_root: Path, now: float 
     if not target.is_relative_to(root) or not target.is_file():
         return None
     return target
+
+
+# uvicorn's access log records "GET <path>?<query>", so a served link would land
+# in the journal with its signature. Redact sig= so logs never hold a usable URL.
+_SIG_PARAM = re.compile(r"([?&]sig=)[^&\s\"]*")
+
+
+class RedactSignatureFilter(logging.Filter):
+    """Replace the sig query value in log record arguments and messages."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.args, tuple):
+            record.args = tuple(_SIG_PARAM.sub(r"\1REDACTED", a) if isinstance(a, str) else a for a in record.args)
+        if isinstance(record.msg, str):
+            record.msg = _SIG_PARAM.sub(r"\1REDACTED", record.msg)
+        return True
+
+
+def install_log_redaction(logger_names: tuple[str, ...] = ("uvicorn.access", "uvicorn.error")) -> None:
+    """Attach the redaction filter once to the loggers that may print request URLs."""
+    for name in logger_names:
+        logger = logging.getLogger(name)
+        if not any(isinstance(f, RedactSignatureFilter) for f in logger.filters):
+            logger.addFilter(RedactSignatureFilter())

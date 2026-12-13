@@ -82,3 +82,30 @@ def test_download_media_without_base_has_no_url(store, monkeypatch):
     monkeypatch.setattr(main, "whatsapp_download_media", lambda *_args: file_path)
 
     assert "url" not in main.download_media("message-1", "123@s.whatsapp.net")
+
+
+def test_access_log_redacts_signature(store, caplog):
+    import logging
+
+    media_links.install_log_redaction()
+    media_links.install_log_redaction()  # idempotent
+    access = logging.getLogger("uvicorn.access")
+    assert sum(isinstance(f, media_links.RedactSignatureFilter) for f in access.filters) == 1
+
+    url = media_links.signed_url(str(store / "123@s.whatsapp.net" / "doc 1.pdf"), store, now=1000)
+    parts, query = _split(url)
+    with caplog.at_level(logging.INFO, logger="uvicorn.access"):
+        access.info('%s - "%s %s HTTP/%s" %d', "10.0.0.1:1", "GET", parts.path + "?" + parts.query, "1.1", 200)
+    text = caplog.text
+    assert query["sig"] not in text
+    assert "sig=REDACTED" in text
+    assert "expires=" in text
+
+
+def test_main_installs_redaction_on_uvicorn_loggers():
+    import logging
+
+    assert main  # imported at module load, which installs the filter
+    for name in ("uvicorn.access", "uvicorn.error"):
+        filters = logging.getLogger(name).filters
+        assert any(isinstance(f, media_links.RedactSignatureFilter) for f in filters)
