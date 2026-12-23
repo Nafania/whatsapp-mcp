@@ -1158,6 +1158,9 @@ type SendMessageRequest struct {
 	Recipient       string `json:"recipient"`
 	Message         string `json:"message"`
 	MediaPath       string `json:"media_path,omitempty"`
+	// MediaBase64 + Filename: inline attachment for clients on another host.
+	MediaBase64     string `json:"media_base64,omitempty"`
+	Filename        string `json:"filename,omitempty"`
 	QuotedMessageID string `json:"quoted_message_id,omitempty"`
 	QuotedSenderJID string `json:"quoted_sender_jid,omitempty"`
 	QuotedContent   string `json:"quoted_content,omitempty"`
@@ -2434,7 +2437,14 @@ func newRESTMux(client *whatsmeow.Client, messageStore *MessageStore, port int, 
 			return
 		}
 
-		if req.Message == "" && req.MediaPath == "" {
+		inlinePath, inlineCleanup, inlineErr := materializeInlineMedia(req.MediaBase64, req.Filename, req.MediaPath)
+		if inlineErr != nil {
+			http.Error(w, inlineErr.Error(), http.StatusBadRequest)
+			return
+		}
+		defer inlineCleanup()
+
+		if req.Message == "" && req.MediaPath == "" && inlinePath == "" {
 			http.Error(w, "Message or media path is required", http.StatusBadRequest)
 			return
 		}
@@ -2455,6 +2465,9 @@ func newRESTMux(client *whatsmeow.Client, messageStore *MessageStore, port int, 
 				return
 			}
 			resolvedMediaPath = canonical
+		}
+		if inlinePath != "" {
+			resolvedMediaPath = inlinePath
 		}
 
 		// Avoid logging req.Message verbatim — it's user content and may
